@@ -1,3 +1,4 @@
+// src/services/UserDataManager.js
 import { UserData } from '../models/UserData.js';
 import { Lock } from '../models/Lock.js';
 import { config } from '../config.js';
@@ -36,6 +37,9 @@ class UserDataManager {
             maxHp: new Map(),
         };
 
+        // NEW: live pose cache (uid -> {x,y,z,heading?,mapId?,ts})
+        this.poseCache = new Map();
+
         // Auto-save des logs JSON
         this.lastAutoSaveTime = 0;
         this.lastLogTime = 0;
@@ -43,6 +47,9 @@ class UserDataManager {
             if (this.lastLogTime < this.lastAutoSaveTime) return;
             this.lastAutoSaveTime = Date.now();
             this.saveAllUserData();
+
+            // Light maintenance: prune stale poses (>60s)
+            try { this.prunePoses?.(); } catch { /* noop */ }
         }, 10 * 1000);
 
         // Clean des joueurs inactifs
@@ -343,8 +350,6 @@ class UserDataManager {
         this.saveAllUserData(usersToSave, saveStartTime);
     }
 
-
-
     getUserIds() {
         return Array.from(this.users.keys());
     }
@@ -608,9 +613,9 @@ class UserDataManager {
     }
 
     /**
- * Démarre une nouvelle session vide (utilisée après un clear manuel ou un restart).
- * Construit toujours un nom horodaté complet avec secondes.
- */
+     * Démarre une nouvelle session vide (utilisée après un clear manuel ou un restart).
+     * Construit toujours un nom horodaté complet avec secondes.
+     */
     _startNewSession(extra = {}, reason = 'manual_restart') {
         const pad = (n) => String(n).padStart(2, '0');
         const now = new Date();
@@ -674,10 +679,51 @@ class UserDataManager {
         return entries;
     }
 
+    // (duplicate name existed in the original file; kept for compatibility)
     getUserIds() {
         return this._getAllUserEntries().map(([uid]) => uid);
     }
 
+    /* ───────────────────────── pose cache API (NEW) ───────────────────────── */
+
+    setPose(uid, pose) {
+        if (uid == null || typeof uid !== 'number') return;
+        if (!pose || typeof pose !== 'object') return;
+        const ts = Number(pose.ts ?? Date.now());
+        const prev = this.poseCache.get(uid);
+
+        // sanitize numeric fields
+        const x = Number(pose.x), y = Number(pose.y), z = Number(pose.z);
+        if (![x, y, z].every(n => Number.isFinite(n) && Math.abs(n) < 1e7)) return;
+
+        const clean = {
+            x, y, z,
+            ...(Number.isFinite(pose.heading) ? { heading: Number(pose.heading) } : {}),
+            ...(pose.mapId != null ? { mapId: pose.mapId } : {}),
+            ts,
+        };
+
+        if (!prev || ts >= (prev.ts ?? 0)) {
+            this.poseCache.set(uid, clean);
+        }
+    }
+
+    getPose(uid) {
+        return this.poseCache.get(Number(uid)) || null;
+    }
+
+    getAllPoses() {
+        const out = {};
+        for (const [uid, p] of this.poseCache.entries()) out[uid] = p;
+        return out;
+    }
+
+    prunePoses(maxAgeMs = 60_000) {
+        const now = Date.now();
+        for (const [uid, p] of this.poseCache.entries()) {
+            if (!p?.ts || now - p.ts > maxAgeMs) this.poseCache.delete(uid);
+        }
+    }
 }
 
 const userDataManager = new UserDataManager();

@@ -156,7 +156,16 @@ class Server {
                 socket.emit('data', { code: 0, user: userData, skills: skillData });
             }
         }, 100);
+
+        // Emit pose even when empty while debugging
+        setInterval(() => {
+            const poses = userDataManager.getAllPoses?.() || {};
+            socket.emit('pose', { at: Date.now(), poses });
+            // Optional: enable for a quick server-side check
+            // console.log('[POSE EMIT]', Object.keys(poses).length);
+        }, 50);
     }
+
 
     _configureSocketListener() {
         socket.on('connection', (sock) => {

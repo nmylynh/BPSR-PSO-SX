@@ -241,6 +241,125 @@ const streamReadString = (reader) => {
 };
 
 /* =========================
+ * Pose sniffing helpers (NEW)
+ * =======================*/
+
+// environment switches
+const DEBUG_MOVEMENT = process?.env?.DEBUG_MOVEMENT === '1';
+const SHOULD_DUMP_ONCE = process?.env?.DUMP_AOI_ONCE === '1';
+let __dumped = false;
+
+const okNum = (n) => typeof n === "number" && Number.isFinite(n) && Math.abs(n) < 1e8;
+
+function asTripletFromArray(v) {
+    if (Array.isArray(v) && v.length >= 3 && okNum(+v[0]) && okNum(+v[1]) && okNum(+v[2])) {
+        return { x: +v[0], y: +v[1], z: +v[2] };
+    }
+    return null;
+}
+
+function asTripletFromObject(o) {
+    if (!o || typeof o !== "object") return null;
+
+    // direct x/y/z variants
+    const x = o.x ?? o.X ?? o.posX ?? o.PosX ?? o.positionX ?? o.PositionX ?? o.XPos ?? o.xpos;
+    const y = o.y ?? o.Y ?? o.posY ?? o.PosY ?? o.positionY ?? o.PositionY ?? o.YPos ?? o.ypos;
+    const z = o.z ?? o.Z ?? o.posZ ?? o.PosZ ?? o.positionZ ?? o.PositionZ ?? o.ZPos ?? o.zpos;
+
+    if (okNum(+x) && okNum(+y) && okNum(+z)) return { x: +x, y: +y, z: +z };
+
+    // some games store plane as X/Z, height as Y; try common combos
+    const X = o.X ?? o.x; const Y = o.Y ?? o.y; const Z = o.Z ?? o.z;
+    if (okNum(+X) && okNum(+Z) && okNum(+Y)) return { x: +X, y: +Y, z: +Z };
+
+    // nested common fields
+    const candidates = [
+        o.pos, o.position, o.Position, o.location, o.transform, o.Transform, o.trans, o.motion, o.coord,
+        o.worldPos, o.WorldPos, o.worldPosition, o.WorldPosition,
+    ];
+    for (const c of candidates) {
+        if (Array.isArray(c)) {
+            const t = asTripletFromArray(c);
+            if (t) return t;
+        } else if (c && typeof c === "object") {
+            const t = asTripletFromObject(c);
+            if (t) return t;
+        }
+    }
+
+    // object with numeric keys {0: x, 1: y, 2: z}
+    if (okNum(+o[0]) && okNum(+o[1]) && okNum(+o[2])) {
+        return { x: +o[0], y: +o[1], z: +o[2] };
+    }
+
+    return null;
+}
+
+const sanitizePose = (o) => {
+    if (!o) return null;
+
+    // array directly
+    const arr = asTripletFromArray(o);
+    if (arr) return arr;
+
+    // object triplet
+    const obj = asTripletFromObject(o);
+    if (!obj) return null;
+
+    // optional heading/yaw/facing
+    const h =
+        o.heading ?? o.Heading ?? o.yaw ?? o.Yaw ?? o.rotY ?? o.rotationY ?? o.facing ?? o.Facing ??
+        o.dir ?? o.Direction ?? o.dirY ?? o.RotationYaw;
+    if (okNum(+h)) obj.heading = +h;
+
+    return obj;
+};
+
+// deep search for any subobject/array that looks like a pose
+const findPoseRec = (obj, depth = 0, maxDepth = 5) => {
+    if (!obj || typeof obj !== "object" || depth > maxDepth) return null;
+
+    // try direct
+    const direct = sanitizePose(obj);
+    if (direct) return direct;
+
+    // priority keys first
+    for (const [k, v] of Object.entries(obj)) {
+        if (typeof v !== "object" || v == null) continue;
+        if (/pos|position|transform|trans|move|motion|loc|location|coord|world|rot|rotation/i.test(k)) {
+            const p = sanitizePose(v) || findPoseRec(v, depth + 1, maxDepth);
+            if (p) return p;
+        }
+    }
+
+    // generic deep search
+    for (const v of Object.values(obj)) {
+        if (typeof v === "object" && v) {
+            const p = sanitizePose(v) || findPoseRec(v, depth + 1, maxDepth);
+            if (p) return p;
+        }
+    }
+
+    return null;
+};
+
+const safeSetPose = (uid, pose, extra = {}) => {
+    if (!uid || !pose) return;
+    try {
+        if (typeof userDataManager?.setPose === 'function') {
+            userDataManager.setPose(uid, { ...pose, mapId: extra.mapId, ts: Date.now() });
+            if (DEBUG_MOVEMENT) {
+                logger.info(
+                    `[POSE] uid=${uid} x=${pose.x?.toFixed?.(2)} y=${pose.y?.toFixed?.(2)} z=${pose.z?.toFixed?.(2)} ` +
+                    (Number.isFinite(pose.heading) ? `h=${pose.heading.toFixed(3)} ` : '') +
+                    (extra?.tag ? `(${extra.tag})` : '')
+                );
+            }
+        }
+    } catch (e) { /* soft */ }
+};
+
+/* =========================
  * State / Options
  * =======================*/
 const INSTANCE_DEBOUNCE_MS = Number(process.env.INSTANCE_DEBOUNCE_MS ?? 0);
@@ -299,6 +418,15 @@ export class PacketProcessor {
         const targetIsPlayer = isUuidPlayer(targetUuid);
         const targetIsMonster = isUuidMonster(targetUuid);
         targetUuid = targetUuid.shiftRight(16);
+
+        // (NEW) Try to sniff pose in delta payloads
+        try {
+            const pose = findPoseRec(aoiSyncDelta);
+            if (pose && targetIsPlayer) {
+                const mapId = instanceTracker?.getCurrentInstanceId?.() ?? null;
+                safeSetPose(targetUuid.toNumber(), pose, { tag: 'DeltaInfo', mapId });
+            }
+        } catch { /* non-critical */ }
 
         const attrs = aoiSyncDelta?.Attrs?.Attrs;
         if (attrs?.length) {
@@ -416,29 +544,28 @@ export class PacketProcessor {
             uuid = Long.isLong(uuid) ? uuid.toUnsigned() : Long.fromValue(uuid).toUnsigned();
         } catch { return; }
 
-        // --- DEBUG ciblé UUID → déclenché juste avant setPlayerUuid ---
-        if (process?.env?.DEBUG_PLAYER_UUID === '1') {
+        // one-time dump (optional)
+        if (SHOULD_DUMP_ONCE && !__dumped) {
             try {
-                const snap = dumpSnapshot('./_uuid_dumps', 'before_setPlayerUuid', toMe, logger);
-                const interesting = snap?.interesting ?? findInterestingFields(toMe);
-                globalThis.__LAST_UUID_INTERESTING__ = globalThis.__LAST_UUID_INTERESTING__ ?? [];
-                const { added, removed, changed } =
-                    diffInteresting(globalThis.__LAST_UUID_INTERESTING__, interesting);
-                logger.info('[DEBUG_UUID] SyncToMeDeltaInfo', {
-                    rawKeys: Object.keys(toMe || {}),
-                    added: added.slice(0, 30),
-                    removed: removed.slice(0, 30),
-                    changed: changed.slice(0, 30),
-                });
-                globalThis.__LAST_UUID_INTERESTING__ = interesting;
-            } catch (e) {
-                logger.warn('[DEBUG_UUID] inspector failed', { err: e?.message });
-            }
+                fs.writeFileSync('./_dump_SyncToMeDeltaInfo.json', JSON.stringify(toMe, null, 2));
+                __dumped = true;
+                logger.info('[DUMP] wrote _dump_SyncToMeDeltaInfo.json');
+            } catch {}
         }
 
         // on maintient les deux pour compat:
         instanceTracker.setPlayerUuid(uuid, { debounceMs: 0 });
         this.#currentUserUuid = uuid;
+
+        // (NEW) Try to sniff my own pose from the "to me" delta
+        try {
+            const pose = findPoseRec(toMe);
+            if (pose) {
+                const uid = uuid.shiftRight(16).toNumber();
+                const mapId = instanceTracker?.getCurrentInstanceId?.() ?? null;
+                safeSetPose(uid, pose, { tag: 'ToMeDelta', mapId });
+            }
+        } catch { /* soft */ }
 
         const base = toMe?.BaseDelta;
         if (base) this.#processAoiSyncDelta(base);
@@ -457,41 +584,22 @@ export class PacketProcessor {
 
             const vData = m.VData;
 
-            // ----- INSPECTEUR (optionnel) -----
-            if (process.env.DEBUG_INSTANCE_KEYS === '1') {
-                const snap = dumpSnapshot('./_vdata_dumps', 'after_SyncContainerData', vData, logger);
-                const currInteresting = snap?.interesting ?? findInterestingFields(vData);
-                try {
-                    globalThis.__LAST_INTERESTING__ = globalThis.__LAST_INTERESTING__ ?? [];
-                    const { added, removed, changed } =
-                        diffInteresting(globalThis.__LAST_INTERESTING__, currInteresting);
+            // one-time dump (optional) – vData is often huge; only if you need
+            // if (SHOULD_DUMP_ONCE && !__dumped) { fs.writeFileSync('./_dump_VData.json', JSON.stringify(vData, null, 2)); __dumped = true; }
 
-                    if (added.length || removed.length || changed.length) {
-                        logger.info('[INSPECT] VData interesting diff', {
-                            added: added.slice(0, 50),
-                            removed: removed.slice(0, 50),
-                            changed: changed.slice(0, 50),
-                        });
-                    } else {
-                        logger.info('[INSPECT] VData interesting diff: (no changes)');
-                    }
-
-                    globalThis.__LAST_INTERESTING__ = currInteresting;
-                } catch (e) {
-                    logger.warn('[INSPECT] diff failed', { err: e?.message });
-                }
-            }
-
-            if (process.env.DEBUG_INSTANCE === '1' && !globalThis.__VDataKeysLogged) {
-                globalThis.__VDataKeysLogged = true;
-                try {
-                    logger.debug(`[INSTANCE] VData keys: ${Object.keys(vData).join(', ')}`);
-                } catch { }
-            }
-
-            // ---- DÉTECTION D’INSTANCE (précise via InstanceTracker) ----
-            // updateFromVData déclenche updateFromSceneData si vData.SceneData est présent.
+            // ---- DÉTECTION D’INSTANCE ----
             instanceTracker.updateFromVData(vData);
+
+            // (NEW) Try to sniff a direct pose in VData (some games keep a working transform here)
+            try {
+                const charId = vData?.CharId;
+                const playerUid = charId ? toNum(charId) : null;
+                const pose = findPoseRec(vData);
+                if (pose && playerUid) {
+                    const mapId = instanceTracker?.getCurrentInstanceId?.() ?? null;
+                    safeSetPose(playerUid, pose, { tag: 'VData', mapId });
+                }
+            } catch { /* ignore */ }
 
             // ---- MISE À JOUR JOUEUR ----
             const charId = vData?.CharId;
@@ -602,6 +710,15 @@ export class PacketProcessor {
         );
         if (!m) return;
 
+        // one-time dump (optional)
+        if (SHOULD_DUMP_ONCE && !__dumped) {
+            try {
+                fs.writeFileSync('./_dump_SyncNearEntities.json', JSON.stringify(m, null, 2));
+                __dumped = true;
+                logger.info('[DUMP] wrote _dump_SyncNearEntities.json');
+            } catch {}
+        }
+
         const appear = m.Appear ?? [];
         const disappear = m.Disappear ?? [];
 
@@ -621,7 +738,7 @@ export class PacketProcessor {
         const populationDelta = (appear.length || 0) - disappearCount;
         instanceTracker.onPopulationDelta(populationDelta);
 
-        // Attributs
+        // Attributs + (NEW) pose sniff on appear entries
         for (const entity of appear) {
             const entUuid = entity?.Uuid;
             if (!entUuid) continue;
@@ -636,6 +753,15 @@ export class PacketProcessor {
 
             const isMonster = (entType === enumType.EntMonster) || (!entType && guessMonster);
             const isChar = (entType === enumType.EntChar) || (!entType && guessPlayer);
+
+            // NEW: attempt to read a pose directly from the appearance object
+            try {
+                const pose = findPoseRec(entity);
+                if (pose && isChar) {
+                    const mapId = instanceTracker?.getCurrentInstanceId?.() ?? null;
+                    safeSetPose(entUid, pose, { tag: 'Appear', mapId });
+                }
+            } catch { /* non-critical */ }
 
             if (attrs?.length) {
                 if (isMonster) this.#processEnemyAttrs(entUid, attrs);

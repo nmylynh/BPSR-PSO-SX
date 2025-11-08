@@ -349,6 +349,10 @@ export function createApiRouter(isPausedInit, SETTINGS_PATH, LOGS_DIR) {
         })
     );
 
+    router.get('/poses', (_req, res) => res.json(userDataManager.getAllPoses?.() || {}));
+    router.get('/poses/:uid', (req, res) => res.json(userDataManager.getPose?.(Number(req.params.uid)) || {}));
+
+
     /* ------------------------ Middleware d’erreur JSON ----------------------- */
     // eslint-disable-next-line no-unused-vars
     router.use((err, _req, res, _next) => {

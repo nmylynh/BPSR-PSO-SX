@@ -12,19 +12,77 @@ const Cap = cap.Cap;
 const decoders = cap.decoders;
 const PROTOCOL = decoders.PROTOCOL;
 
-const clearDataOnServerChange = () => {
-    userDataManager.refreshEnemyCache();
-    if (
-        !globalSettings.autoClearOnServerChange ||
-        userDataManager.lastLogTime === 0 ||
-        userDataManager.users.size === 0
-    ) {
-        return;
-    }
-    //userDataManager.clearAll({ persistSession: true, reasonEnd: 'server_changed' });
-    //logger.info('Server changed, statistics cleared!');
+/** ───────────────────────── helpers ───────────────────────── */
+
+const flowKey = (srcaddr, srcport, dstaddr, dstport) => `${srcaddr}:${srcport}->${dstaddr}:${dstport}`;
+const reverseFlowKey = (k) => {
+    const [a, b] = k.split('->');
+    const [src, sp] = a.split(':');
+    const [dst, dp] = b.split(':');
+    return `${dst}:${dp}->${src}:${sp}`;
 };
 
+const isSceneIdentifyPayload = (buf) => {
+    try {
+        // original heuristic(s) from your code
+        if (buf?.length > 10 && buf[4] === 0) {
+            const data = buf.subarray(10);
+            if (!data.length) return false;
+            const stream = Readable.from(data, { objectMode: false });
+
+            while (true) {
+                const len_buf = stream.read(4);
+                if (!len_buf) break;
+
+                const packetLength = len_buf.readUInt32BE();
+                if (packetLength > 0x100000 || packetLength < 4) break;
+
+                const data1 = stream.read(packetLength - 4);
+                if (!data1) break;
+
+                const signature = Buffer.from([0x00, 0x63, 0x33, 0x53, 0x42, 0x00]); // c3SB??
+                if (Buffer.compare(data1.subarray(5, 5 + signature.length), signature) === 0) {
+                    return true;
+                }
+            }
+        }
+        if (buf?.length === 0x62) {
+            const signature = Buffer.from([
+                0x00,0x00,0x00,0x62,0x00,0x03,0x00,0x00,0x00,0x01,0x00,0x11,0x45,0x14,
+                0x00,0x00,0x00,0x00,0x0a,0x4e,0x08,0x01,0x22,0x24
+            ]);
+            if (
+                Buffer.compare(buf.subarray(0, 10), signature.subarray(0, 10)) === 0 &&
+                Buffer.compare(buf.subarray(14, 14 + 6), signature.subarray(14, 14 + 6)) === 0
+            ) {
+                return true;
+            }
+        }
+    } catch(_) {}
+    return false;
+};
+
+/** ───────────────────────── per-flow state ───────────────────────── */
+class Flow {
+    constructor(key) {
+        this.key = key;                 // "src:sp->dst:dp"
+        this.isScene = false;           // scene server detected
+        this._data = Buffer.alloc(0);   // reassembly payload
+        this.nextSeq = -1;              // next TCP seq
+        this.cache = new Map();         // seq -> Buffer
+        this.lastTime = 0;              // activity ts
+        this.lock = new Lock();
+        this.processor = new PacketProcessor();
+    }
+    clearTcp() {
+        this._data = Buffer.alloc(0);
+        this.nextSeq = -1;
+        this.cache.clear();
+        this.lastTime = 0;
+    }
+}
+
+/** ───────────────────────── main class ───────────────────────── */
 export class PacketInterceptor {
     static start(server, port, resolve, reject) {
         server.listen(port, async () => {
@@ -53,23 +111,14 @@ export class PacketInterceptor {
             logger.info('Welcome!');
             logger.info('Attempting to find the game server, please wait!');
 
-            let current_server = '';
-            let _data = Buffer.alloc(0);
-            let tcp_next_seq = -1;
-            let tcp_cache = new Map();
-            let tcp_last_time = 0;
-            const tcp_lock = new Lock();
+            // ── NEW: multi-flow state ───────────────────────────────
+            /** @type {Map<string, Flow>} */
+            const flows = new Map();
 
-            const clearTcpCache = () => {
-                _data = Buffer.alloc(0);
-                tcp_next_seq = -1;
-                tcp_last_time = 0;
-                tcp_cache.clear();
-            };
-
-            const fragmentIpCache = new Map();
             const FRAGMENT_TIMEOUT = 30000;
-            const getTCPPacket = (frameBuffer, ethOffset) => {
+            const fragmentIpCache = new Map();
+
+            const getTCPPayloadOrFragment = (frameBuffer, ethOffset) => {
                 const ipPacket = decoders.IPV4(frameBuffer, ethOffset);
                 const ipId = ipPacket.info.id;
                 const isFragment = (ipPacket.info.flags & 0x1) !== 0;
@@ -136,118 +185,90 @@ export class PacketInterceptor {
                 const ethPacket = decoders.Ethernet(frameBuffer);
                 if (ethPacket.info.type !== PROTOCOL.ETHERNET.IPV4) return;
 
+                const tcpBuffer = getTCPPayloadOrFragment(frameBuffer, ethPacket.offset);
+                if (tcpBuffer === null) return;
+
                 const ipPacket = decoders.IPV4(frameBuffer, ethPacket.offset);
                 const { srcaddr, dstaddr } = ipPacket.info;
-
-                const tcpBuffer = getTCPPacket(frameBuffer, ethPacket.offset);
-                if (tcpBuffer === null) return;
 
                 const tcpPacket = decoders.TCP(tcpBuffer);
                 const buf = Buffer.from(tcpBuffer.subarray(tcpPacket.hdrlen));
                 const { srcport, dstport } = tcpPacket.info;
-                const src_server = `${srcaddr}:${srcport} -> ${dstaddr}:${dstport}`;
 
-                await tcp_lock.acquire();
+                // flow identification
+                const key = flowKey(srcaddr, srcport, dstaddr, dstport);
+                const rev = reverseFlowKey(key);
+
+                // get/create flow
+                let f = flows.get(key) || flows.get(rev);
+                if (!f) {
+                    f = new Flow(key);
+                    flows.set(key, f);
+                }
+
+                await f.lock.acquire();
                 try {
-                    if (current_server !== src_server) {
+                    // Try to detect scene server for this flow (once)
+                    if (!f.isScene) {
                         try {
-                            if (buf[4] == 0) {
-                                const data = buf.subarray(10);
-                                if (data.length) {
-                                    const stream = Readable.from(data, { objectMode: false });
-                                    let data1;
-                                    do {
-                                        const len_buf = stream.read(4);
-                                        if (!len_buf) break;
-
-                                        const packetLength = len_buf.readUInt32BE();
-                                        if (packetLength > 0x100000 || packetLength < 4) {
-                                            logger.warn(
-                                                `Invalid packet length during server identification: ${packetLength}. Discarding buffer.`
-                                            );
-                                            stream.destroy();
-                                            break;
-                                        }
-
-                                        data1 = stream.read(packetLength - 4);
-                                        if (!data1) break;
-
-                                        const signature = Buffer.from([0x00, 0x63, 0x33, 0x53, 0x42, 0x00]); //c3SB??
-                                        if (Buffer.compare(data1.subarray(5, 5 + signature.length), signature) !== 0)
-                                            break;
-
-                                        if (current_server !== src_server) {
-                                            current_server = src_server;
-                                            clearTcpCache();
-                                            tcp_next_seq = tcpPacket.info.seqno + buf.length;
-                                            //clearDataOnServerChange();
-                                            logger.info('Got Scene Server Address: ' + src_server);
-                                        }
-                                    } while (data1 && data1.length);
-                                }
+                            if (isSceneIdentifyPayload(buf)) {
+                                f.isScene = true;
+                                f.clearTcp();
+                                f.nextSeq = (tcpPacket.info.seqno + buf.length) >>> 0;
+                                logger.info(`Got Scene Server Address: ${srcaddr}:${srcport} -> ${dstaddr}:${dstport} (flow ${key})`);
                             }
-                            if (buf.length === 0x62) {
-                                const signature = Buffer.from([
-                                    0x00, 0x00, 0x00, 0x62, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x11, 0x45, 0x14,
-                                    0x00, 0x00, 0x00, 0x00, 0x0a, 0x4e, 0x08, 0x01, 0x22, 0x24,
-                                ]);
-                                if (
-                                    Buffer.compare(buf.subarray(0, 10), signature.subarray(0, 10)) === 0 &&
-                                    Buffer.compare(buf.subarray(14, 14 + 6), signature.subarray(14, 14 + 6)) === 0
-                                ) {
-                                    if (current_server !== src_server) {
-                                        current_server = src_server;
-                                        clearTcpCache();
-                                        tcp_next_seq = tcpPacket.info.seqno + buf.length;
-                                        //clearDataOnServerChange();
-                                        logger.info('Got Scene Server Address by Login Return Packet: ' + src_server);
-                                    }
-                                }
-                            }
-                        } catch (e) {}
-                        return;
-                    }
-
-                    if (tcp_next_seq === -1) {
-                        if (buf.length > 4 && buf.readUInt32BE() < 0x0fffff) {
-                            tcp_next_seq = tcpPacket.info.seqno;
-                        } else {
-                            logger.error('Unexpected TCP capture error! tcp_next_seq is -1');
+                        } catch (e) {
+                            // ignore identification errors
                         }
                     }
 
-                    if (tcp_next_seq - tcpPacket.info.seqno <= 0 || tcp_next_seq === -1) {
-                        tcp_cache.set(tcpPacket.info.seqno, buf);
+                    // If we haven't established seq yet but the buffer looks framed, set nextSeq baseline
+                    if (f.nextSeq === -1) {
+                        if (buf.length > 4 && buf.readUInt32BE() < 0x0fffff) {
+                            f.nextSeq = tcpPacket.info.seqno;
+                        } else {
+                            // not obviously framed; keep waiting for next
+                        }
                     }
 
-                    while (tcp_cache.has(tcp_next_seq)) {
-                        const seq = tcp_next_seq;
-                        const cachedTcpData = tcp_cache.get(seq);
-                        _data = _data.length === 0 ? cachedTcpData : Buffer.concat([_data, cachedTcpData]);
-                        tcp_next_seq = (seq + cachedTcpData.length) >>> 0;
-                        tcp_cache.delete(seq);
-                        tcp_last_time = Date.now();
+                    // Reassembly for this flow
+                    if (f.nextSeq - tcpPacket.info.seqno <= 0 || f.nextSeq === -1) {
+                        f.cache.set(tcpPacket.info.seqno, buf);
                     }
 
-                    while (_data.length > 4) {
-                        const packetSize = _data.readUInt32BE();
-                        if (_data.length < packetSize) break;
+                    while (f.cache.has(f.nextSeq)) {
+                        const seq = f.nextSeq;
+                        const cachedTcpData = f.cache.get(seq);
+                        f._data = f._data.length === 0 ? cachedTcpData : Buffer.concat([f._data, cachedTcpData]);
+                        f.nextSeq = (seq + cachedTcpData.length) >>> 0;
+                        f.cache.delete(seq);
+                        f.lastTime = Date.now();
+                    }
+
+                    // Frame extraction for this flow
+                    while (f._data.length > 4) {
+                        const packetSize = f._data.readUInt32BE();
+                        if (f._data.length < packetSize) break;
                         if (packetSize > 0x0fffff) {
                             logger.error(
-                                `Invalid Length!! ${_data.length},${packetSize},${_data.toString('hex')},${tcp_next_seq}`
+                                `Invalid Length!! ${f._data.length},${packetSize},${f._data.toString('hex')},${f.nextSeq}`
                             );
-                            _data = Buffer.alloc(0);
+                            f._data = Buffer.alloc(0);
                             break;
                         }
-                        if (_data.length >= packetSize) {
-                            const packet = _data.subarray(0, packetSize);
-                            _data = _data.subarray(packetSize);
-                            const processor = new PacketProcessor();
-                            processor.processPacket(packet);
+                        if (f._data.length >= packetSize) {
+                            const packet = f._data.subarray(0, packetSize);
+                            f._data = f._data.subarray(packetSize);
+                            // Each flow has its own PacketProcessor
+                            try {
+                                f.processor.processPacket(packet);
+                            } catch (e) {
+                                logger.warn(`[Flow ${key}] processor error: ${e?.message}`);
+                            }
                         }
                     }
                 } finally {
-                    tcp_lock.release();
+                    f.lock.release();
                 }
             };
 
@@ -262,6 +283,7 @@ export class PacketInterceptor {
                 }
             })();
 
+            // housekeeping: trim stale fragment caches + stale flows
             setInterval(() => {
                 const now = Date.now();
                 let clearedFragments = 0;
@@ -274,12 +296,13 @@ export class PacketInterceptor {
                 if (clearedFragments > 0) {
                     logger.debug(`Cleared ${clearedFragments} expired IP fragment caches`);
                 }
-                if (tcp_last_time && Date.now() - tcp_last_time > FRAGMENT_TIMEOUT) {
-                    logger.warn(
-                        'Cannot capture the next packet! Is the game closed or disconnected? seq: ' + tcp_next_seq
-                    );
-                    current_server = '';
-                    clearTcpCache();
+
+                // Drop flows that went quiet
+                for (const [k, f] of flows.entries()) {
+                    if (f.lastTime && now - f.lastTime > FRAGMENT_TIMEOUT) {
+                        logger.warn(`Flow stale: ${k} — dropping reassembly state`);
+                        flows.delete(k);
+                    }
                 }
             }, 10000);
 
