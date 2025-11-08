@@ -55,6 +55,44 @@
         };
     };
 
+    // Format % with 1 decimal
+    const PF_INTL = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+    const pct = (ratio) => {
+        const r = Math.max(0, toNum(ratio));
+        return `${PF_INTL.format(r * 100)}%`;
+    };
+
+    // Collect ALL damage spells for a player, in descending damage
+    function getAllDamageSpellsFromPlayer(p) {
+        // Prefer explicit topDamageSpells
+        if (Array.isArray(p?.topDamageSpells) && p.topDamageSpells.length) {
+            return p.topDamageSpells
+                .map(s => ({
+                    id: s.id,
+                    name: s.name || s.id,
+                    damage: toNum(s.damage),
+                }))
+                .filter(s => s.damage > 0)
+                .sort((a, b) => b.damage - a.damage);
+        }
+
+        // Fallback: old "skills" shape
+        const skills = p?.skills || p?.snapshot?.skills || p?.skillsByUser || null;
+        if (skills && typeof skills === "object") {
+            return Object.entries(skills)
+                .map(([id, s]) => ({
+                    id,
+                    name: s?.displayName || s?.name || id,
+                    damage: toNum(s?.totalDamage ?? s?.total_damage),
+                }))
+                .filter(s => s.damage > 0)
+                .sort((a, b) => b.damage - a.damage);
+        }
+
+        return [];
+    }
+
+
     /* ========== Class mapping ========== */
     const CLASS_ICON_MAP = Object.freeze({
         wind_knight: "/assets/classes/wind_knight.webp",
@@ -397,17 +435,31 @@
             const icon = classIconFor(p);
             const classKey = getClassKey(clsText);
 
+            const totalDamage = toNum(p?.totals?.damage || 0);
+            const maxDamage = Math.max(1, ...players.map(pp => pp?.totals?.damage || 0));
+            const maxHeal = Math.max(1, ...players.map(pp => pp?.totals?.heal || 0));
+
+            const dmgRatio = totalDamage / maxDamage;
+            const healRatio = (p?.totals?.heal || 0) / maxHeal;
+
             const topArray = getTop3SpellsFromPlayer(p);
 
+            // Show % damage for DPS items in Top 3; leave HPS as its raw short value
             const topHtml = topArray.length
-                ? topArray.map(s => `
+                ? topArray.map(s => {
+                    const isDPS = s.kind === "DPS";
+                    const display = isDPS && totalDamage > 0 ? pct(s.val / totalDamage) : short(s.val);
+                    const titleVal = isDPS && totalDamage > 0
+                        ? `${fmt(s.val)} (${pct(s.val / totalDamage)})`
+                        : fmt(s.val);
+
+                    return `
 <li class="spell-line">
-  <span class="spell-kind ${s.kind === "DPS" ? "is-dps" : "is-hps"}">
-    ${s.kind === "DPS" ? "DMG" : "HEAL"}
-  </span>
+  <span class="spell-kind ${isDPS ? "is-dps" : "is-hps"}">${isDPS ? "DMG" : "HEAL"}</span>
   <span class="spell-name" title="${esc(s.name)}">${esc(s.name)}</span>
-  <span class="spell-val" title="${fmt(s.val)}">${short(s.val)}</span>
-</li>`).join("")
+  <span class="spell-val" title="${titleVal}">${display}</span>
+</li>`;
+                }).join("")
                 : `
 <li class="spell-line">
   <span class="spell-kind">—</span>
@@ -415,8 +467,21 @@
   <span class="spell-val">—</span>
 </li>`;
 
-            const dmgRatio = (p?.totals?.damage || 0) / maxDamage;
-            const healRatio = (p?.totals?.heal || 0) / maxHeal;
+            // Build the full damage-spell list (ALL spells) with % of total damage
+            const allDmgSpells = getAllDamageSpellsFromPlayer(p);
+            const allSpellsHTML = allDmgSpells.length
+                ? allDmgSpells.map(s => `
+<li class="spell-line">
+  <span class="spell-kind is-dps">DMG</span>
+  <span class="spell-name" title="${esc(s.name)}">${esc(s.name)}</span>
+  <span class="spell-val" title="${fmt(s.damage)}">${totalDamage > 0 ? pct(s.damage / totalDamage) : "0%"}</span>
+</li>`).join("")
+                : `
+<li class="spell-line">
+  <span class="spell-kind">—</span>
+  <span class="spell-name">No damage spells</span>
+  <span class="spell-val">—</span>
+</li>`;
 
             return `
 <article class="player-card pc-optim cc-${classKey}" tabindex="0" aria-label="${esc(p.name)}">
@@ -439,7 +504,7 @@
     <div class="meter">
       <label>Damage</label>
       ${barSVG(dmgRatio, "dps")}
-      <div class="value" title="${fmt(p?.totals?.damage || 0)}">${short(p?.totals?.damage || 0)}</div>
+      <div class="value" title="${fmt(totalDamage)}">${short(totalDamage)}</div>
     </div>
     <div class="meter">
       <label>Healing</label>
@@ -453,9 +518,16 @@
     <ol class="tops-list">
       ${topHtml}
     </ol>
+
+    <!-- New: click to expand ALL damage spells with % -->
+    <button class="toggle-all" type="button" aria-expanded="false">Show all damage spells ▸</button>
+    <ol class="all-spells hidden">
+      ${allSpellsHTML}
+    </ol>
   </div>
 </article>`;
         }).join("");
+
 
         // Swap sans flash + fade-in
         requestAnimationFrame(() => {
@@ -805,5 +877,18 @@
 
         // Premier rendu
         renderList(els.search?.value || "", { preserveDetail: true });
+
+        // Toggle "Show all" per player card
+        els.grid.addEventListener("click", (e) => {
+            const btn = e.target.closest(".toggle-all");
+            if (!btn) return;
+
+            const list = btn.nextElementSibling;
+            if (!list || !list.classList.contains("all-spells")) return;
+
+            const isHidden = list.classList.toggle("hidden");
+            btn.setAttribute("aria-expanded", String(!isHidden));
+            btn.textContent = isHidden ? "Show all ▸" : "Hide all ▾";
+        });
     });
 })();

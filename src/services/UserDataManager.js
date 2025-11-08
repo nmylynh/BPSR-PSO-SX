@@ -450,18 +450,15 @@ class UserDataManager {
         const topDamageSpells = spells
             .filter(s => s.damage > 0)
             .sort((a, b) => b.damage - a.damage)
-            .slice(0, 3)
             .map(s => ({ id: s.id, name: s.name, damage: s.damage }));
 
         const topHealSpells = spells
             .filter(s => s.heal > 0)
             .sort((a, b) => b.heal - a.heal)
-            .slice(0, 3)
             .map(s => ({ id: s.id, name: s.name, heal: s.heal }));
 
         const topAllSpells = spells
             .sort((a, b) => b.value - a.value)
-            .slice(0, 3)
             .map(s => ({
                 id: s.id,
                 name: s.name,
